@@ -1,6 +1,5 @@
 #!/bin/bash
-# HackRF receive tools, launched from EmulationStation via runcommand (which
-# starts joy2key, so the gamepad drives dialog).
+# HackRF receive tools, launched from EmulationStation via runcommand.
 #
 # RECEIVE ONLY, deliberately: nothing here calls hackrf_transfer -t, and the
 # antenna amp and bias tee stay off.
@@ -11,10 +10,18 @@ RATE=2000000                            # lowest rate the HackRF is specified fo
 LNA=32 VGA=24
 TMP=$(mktemp -d) || exit 1
 RXPID=
-cleanup() { [ -n "$RXPID" ] && kill "$RXPID" 2>/dev/null; rm -rf "$TMP"; }
+# Turns gamepad presses into keys. runcommand stops its own copy just before it
+# launches us, so without this the menu ignores every button.
+JOY2KEY=/opt/retropie/admin/joy2key/joy2key
+cleanup() {
+    [ -n "$RXPID" ] && kill "$RXPID" 2>/dev/null
+    "$JOY2KEY" stop
+    rm -rf "$TMP"
+}
 trap cleanup EXIT
 trap 'exit 1' INT TERM HUP
 mkdir -p "$CAP"
+"$JOY2KEY" start 2>/dev/null
 
 dlg()  { dialog --backtitle "$BACKTITLE" "$@"; }
 # Prints the chosen tag. Draws on /dev/tty, not the usual 1>&2 swap: runcommand
@@ -176,14 +183,23 @@ captures() {
     done
 }
 
+listen() {      # fm|air - tuner draws its own screen and takes the same keys
+    radio_ready || return
+    "$HOME/instruments/tuner" "$1" 2>"$TMP/err" ||
+        dlg --title "Radio stopped" --textbox "$TMP/err" 10 60
+}
+
 while true; do
     CHOICE=$(pick --title "Radio Tools" --cancel-label Exit \
-        --menu "\nD-pad to move, A to select, B to go back\n" 14 62 4 \
+        --menu "\nD-pad to move, A to select, B to go back\n" 16 62 6 \
+        fm     "FM radio" \
+        air    "Aircraft radio" \
         scan   "Scan for signals" \
         decode "Decode sensors and remotes live" \
         record "Record a raw signal" \
         saved  "Saved captures") || break
     case "$CHOICE" in
+        fm|air) listen "$CHOICE" ;;
         scan) scan ;;
         decode) decode_live ;;
         record) record ;;

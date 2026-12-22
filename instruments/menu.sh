@@ -1,10 +1,16 @@
 #!/bin/bash
-# Instrument server control panel, launched from EmulationStation via runcommand
-# (which hands over the display and starts joy2key, so the gamepad drives dialog).
+# Instrument server control panel, launched from EmulationStation via runcommand.
 export TERM=linux
 BACKTITLE="PiBoy DMG - Instrument Servers"
 DATA=$HOME/instruments/data
 TMP=/tmp/inst.out                       # one screen is shown at a time
+
+# Turns gamepad presses into keys. runcommand stops its own copy just before it
+# launches us, so without this the menu ignores every button.
+JOY2KEY=/opt/retropie/admin/joy2key/joy2key
+trap '"$JOY2KEY" stop' EXIT
+trap 'exit 1' INT TERM HUP
+"$JOY2KEY" start 2>/dev/null
 
 # Every instrument is described once, here. Adding a fourth means adding a row,
 # not renumbering a menu and a case arm in lockstep. Discovery by unit-name

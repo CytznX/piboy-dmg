@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the instrument-server control panel and its units.
 #
-# Ten files go to seven different places and nothing else states where; without
+# Eleven files go to seven different places and nothing else states where; without
 # this, reproducing the setup means reverse-engineering paths out of menu.sh and
 # a flattened config filename. Mirrors config/udev/install.sh.
 set -euo pipefail
@@ -32,6 +32,14 @@ install -d -o "$USER_NAME" -g "$USER_NAME" \
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" menu.sh "$HOME_DIR/instruments/menu.sh"
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" radio.sh "$HOME_DIR/instruments/radio.sh"
 say "menus      -> $HOME_DIR/instruments/{menu,radio}.sh"
+
+# FM and aircraft receiver behind Radio Tools. Optional: the rest works without.
+if gcc -O3 -ffast-math -o "$HOME_DIR/instruments/tuner" tuner.c \
+       -lhackrf -lasound -lm -lpthread; then
+    say "tuner      -> $HOME_DIR/instruments/tuner"
+else
+    warn "tuner did not build; needs: sudo apt install gcc libhackrf-dev libasound2-dev"
+fi
 
 tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
 for u in piboy-smartscope.service piboy-rtl433.service; do sub "$u" > "$tmpd/$u"; done
