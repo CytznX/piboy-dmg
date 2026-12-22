@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the instrument-server control panel and its units.
 #
-# Seven files go to six different places and nothing else states where; without
+# Ten files go to seven different places and nothing else states where; without
 # this, reproducing the setup means reverse-engineering paths out of menu.sh and
 # a flattened config filename. Mirrors config/udev/install.sh.
 set -euo pipefail
@@ -30,7 +30,8 @@ install -d -o "$USER_NAME" -g "$USER_NAME" \
         "$HOME_DIR/RetroPie/roms/ports"
 
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" menu.sh "$HOME_DIR/instruments/menu.sh"
-say "menu       -> $HOME_DIR/instruments/menu.sh"
+install -m 755 -o "$USER_NAME" -g "$USER_NAME" radio.sh "$HOME_DIR/instruments/radio.sh"
+say "menus      -> $HOME_DIR/instruments/{menu,radio}.sh"
 
 tmpd=$(mktemp -d); trap 'rm -rf "$tmpd"' EXIT
 for u in piboy-smartscope.service piboy-rtl433.service; do sub "$u" > "$tmpd/$u"; done
@@ -67,11 +68,17 @@ sudo install -d /opt/retropie/configs/ports/instruments
 sub ports-instruments-emulators.cfg > "$tmpd/emulators.cfg"
 sudo install -m 644 -o "$USER_NAME" -g "$USER_NAME" \
      "$tmpd/emulators.cfg" /opt/retropie/configs/ports/instruments/emulators.cfg
-say "runcommand -> /opt/retropie/configs/ports/instruments/emulators.cfg"
+sudo install -d /opt/retropie/configs/ports/radio
+sub ports-radio-emulators.cfg > "$tmpd/radio.cfg"
+sudo install -m 644 -o "$USER_NAME" -g "$USER_NAME" \
+     "$tmpd/radio.cfg" /opt/retropie/configs/ports/radio/emulators.cfg
+say "runcommand -> /opt/retropie/configs/ports/{instruments,radio}/emulators.cfg"
 
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" \
      "Instrument Servers.sh" "$HOME_DIR/RetroPie/roms/ports/Instrument Servers.sh"
-say "ES port    -> $HOME_DIR/RetroPie/roms/ports/Instrument Servers.sh"
+install -m 755 -o "$USER_NAME" -g "$USER_NAME" \
+     "Radio Tools.sh" "$HOME_DIR/RetroPie/roms/ports/Radio Tools.sh"
+say "ES ports   -> $HOME_DIR/RetroPie/roms/ports/{Instrument Servers,Radio Tools}.sh"
 
 # plugdev so the non-root scope server can claim the device; systemd-journal so
 # the menu's Logs screen shows unit output instead of "-- No entries --".
