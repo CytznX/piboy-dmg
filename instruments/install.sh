@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the instrument-server control panel and its units.
 #
-# Eleven files go to seven different places and nothing else states where; without
+# Twelve files go to seven different places and nothing else states where; without
 # this, reproducing the setup means reverse-engineering paths out of menu.sh and
 # a flattened config filename. Mirrors config/udev/install.sh.
 set -euo pipefail
@@ -32,6 +32,13 @@ install -d -o "$USER_NAME" -g "$USER_NAME" \
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" menu.sh "$HOME_DIR/instruments/menu.sh"
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" radio.sh "$HOME_DIR/instruments/radio.sh"
 say "menus      -> $HOME_DIR/instruments/{menu,radio}.sh"
+
+# readsb decodes for the plane tracker. Mask its service BEFORE installing it, or
+# it would start at boot and hunt for an RTL-SDR.
+install -m 755 -o "$USER_NAME" -g "$USER_NAME" planes "$HOME_DIR/instruments/planes"
+say "planes     -> $HOME_DIR/instruments/planes"
+command -v readsb >/dev/null ||
+    warn "planes needs: sudo systemctl mask readsb; sudo apt install readsb"
 
 # FM and aircraft receiver behind Radio Tools. Optional: the rest works without.
 if gcc -O3 -ffast-math -o "$HOME_DIR/instruments/tuner" tuner.c \

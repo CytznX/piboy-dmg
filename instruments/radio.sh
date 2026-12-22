@@ -183,23 +183,25 @@ captures() {
     done
 }
 
-listen() {      # fm|air - tuner draws its own screen and takes the same keys
+listen() {      # program [arg] - draws its own screen and takes the same keys
     radio_ready || return
-    "$HOME/instruments/tuner" "$1" 2>"$TMP/err" ||
+    "$HOME/instruments/$1" "${@:2}" 2>"$TMP/err" ||
         dlg --title "Radio stopped" --textbox "$TMP/err" 10 60
 }
 
 while true; do
     CHOICE=$(pick --title "Radio Tools" --cancel-label Exit \
-        --menu "\nD-pad to move, A to select, B to go back\n" 16 62 6 \
+        --menu "\nD-pad to move, A to select, B to go back\n" 17 62 7 \
         fm     "FM radio" \
         air    "Aircraft radio" \
+        planes "Plane tracker" \
         scan   "Scan for signals" \
         decode "Decode sensors and remotes live" \
         record "Record a raw signal" \
         saved  "Saved captures") || break
     case "$CHOICE" in
-        fm|air) listen "$CHOICE" ;;
+        fm|air) listen tuner "$CHOICE" ;;
+        planes) listen planes ;;
         scan) scan ;;
         decode) decode_live ;;
         record) record ;;

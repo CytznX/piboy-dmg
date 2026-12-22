@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+"""Plane tracker: HackRF on 1090 MHz -> readsb -> a radar screen. RECEIVE ONLY.
+
+Keys are the ones joy2key sends for the gamepad: Up/Down pick a plane,
+Left/Right zoom, B (Esc) exits.
+
+readsb does the decoding. It has no HackRF support, but reads unsigned 8-bit IQ
+from a pipe; hackrf_transfer writes signed, and tr flips the sign bit. It takes
+two copies of readsb: one reading a pipe runs on a made-up clock and never lists
+an aircraft, so it only decodes, and a second one tracks in real time.
+
+The radar is centred on you if ~/radio/location holds "latitude longitude",
+otherwise on the planes themselves.
+"""
+import curses, json, math, os, signal, socket, subprocess, sys, tempfile, time
+
+RATE = "2400000"                        # the rate readsb's demodulator expects
+PORT = "30981"                          # tracker's input, this machine only
+ZOOM = [5, 10, 25, 50, 100, 150, 250]   # miles to the edge
+ARROW = "↑↗→↘↓↙←↖"
+COMPASS = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+
+
+def start(tmp, source=None):
+    """Start the pipeline; returns its processes, radio first."""
+    err = open(tmp + "/err", "wb")
+    radio = source or ["hackrf_transfer", "-r", "-", "-f", "1090000000", "-s", RATE,
+                       "-a", "0", "-l", "40", "-g", os.environ.get("PLANES_VGA", "30")]
+    a = subprocess.Popen(radio, stdout=subprocess.PIPE, stderr=err)
+    b = subprocess.Popen(["tr", r"\000-\377", r"\200-\377\000-\177"], stdin=a.stdout,
+                         stdout=subprocess.PIPE, stderr=err, env={**os.environ, "LC_ALL": "C"})
+    d = subprocess.Popen(["readsb", "--net-only", "--net-bind-address", "127.0.0.1",
+                          "--net-ri-port", PORT, "--quiet", "--write-json", tmp],
+                         stdout=err, stderr=err)
+    for _ in range(50):                 # until the tracker is listening
+        try:
+            sock = socket.create_connection(("127.0.0.1", int(PORT)))
+            break
+        except OSError:
+            time.sleep(0.1)
+    else:
+        stop([a, b, d])
+        sys.exit("the plane decoder did not start")
+    # stdbuf: decoded messages must arrive as they happen, not 4 KB at a time.
+    c = subprocess.Popen(["stdbuf", "-oL", "readsb", "--device-type", "ifile", "--ifile", "-",
+                          "--iformat", "UC8", "--dcfilter", "--fix", "--raw"],
+                         stdin=b.stdout, stdout=sock, stderr=err)
+    sock.close()
+    a.stdout.close()
+    b.stdout.close()
+    return [a, b, c, d]
+
+
+def stop(procs):
+    for p in procs:
+        p.terminate()
+    for p in procs:
+        try:
+            p.wait(3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+
+def home():
+    try:
+        lat, lon = open(os.path.expanduser("~/radio/location")).read().replace(",", " ").split()[:2]
+        return float(lat), float(lon)
+    except (OSError, ValueError):
+        return None
+
+
+def load(tmp):
+    try:
+        d = json.load(open(tmp + "/aircraft.json"))
+    except (OSError, ValueError):       # not written yet
+        return [], 0
+    planes = [p for p in d["aircraft"] if p.get("seen", 99) < 60]
+    return sorted(planes, key=lambda p: ("lat" not in p, p["hex"])), d.get("messages", 0)
+
+
+def offset(p, c):
+    """Miles east and north of c."""
+    return ((p["lon"] - c[1]) * 69.17 * math.cos(math.radians(c[0])), (p["lat"] - c[0]) * 69.05)
+
+
+def name(p):
+    return p.get("flight", "").strip() or p["hex"].upper()
+
+
+def alt(p):
+    a = p.get("alt_baro", p.get("alt_geom"))
+    return "ground" if a == "ground" else f"{a:,} ft" if a is not None else "-"
+
+
+def describe(p, here):
+    out = [name(p), alt(p)]
+    if "gs" in p:
+        out.append(f"{p['gs'] * 1.151:.0f} mph")
+    if "track" in p:
+        out.append("heading " + COMPASS[round(p["track"] / 45) % 8])
+    v = p.get("baro_rate", p.get("geom_rate", 0))
+    if abs(v) > 200:
+        out.append("climbing" if v > 0 else "descending")
+    if here and "lat" in p:
+        x, y = offset(p, here)
+        out.append(f"{math.hypot(x, y):.0f} mi {COMPASS[round(math.degrees(math.atan2(x, y)) / 45) % 8]} of you")
+    return "   ".join(out)
+
+
+def draw(scr, planes, msgs, sel, zoom, here, since):
+    h, w = scr.getmaxyx()
+
+    def put(y, x, s, a=0):
+        if 0 <= y < h and 0 <= x < w:
+            try:
+                scr.addstr(y, x, s[:w - x], a)
+            except curses.error:        # the bottom-right cell always complains
+                pass
+
+    scr.erase()
+    # The status bar covers the first two rows.
+    put(2, 2, "PLANE TRACKER", curses.A_BOLD | curses.color_pair(1))
+    put(2, 18, f"{len(planes)} planes   {msgs} messages   {ZOOM[zoom]} mi")
+    ry = (h - 8) // 2
+    rx = min(ry * 2, w // 2 - 12)       # character cells are twice as tall as wide
+    cy, cx = 4 + ry, 2 + rx
+    for frac in (0.5, 1):
+        for d in range(0, 360, 6):
+            put(cy - round(ry * frac * math.cos(math.radians(d))),
+                cx + round(rx * frac * math.sin(math.radians(d))), "·", curses.A_DIM)
+    put(cy, cx, "+", curses.color_pair(1))
+    put(4, cx, "N", curses.A_DIM)
+    placed = [p for p in planes if "lat" in p]
+    centre = here or (placed and (sum(p["lat"] for p in placed) / len(placed),
+                                  sum(p["lon"] for p in placed) / len(placed)))
+    lx = cx + rx + 3
+    rows = h - 9
+    first = max(0, sel - rows + 1)
+    for i, p in enumerate(planes):
+        on = curses.color_pair(2) | curses.A_BOLD if i == sel else 0
+        if first <= i < first + rows:
+            put(4 + i - first, lx, f"{name(p):<8} {alt(p):>10}", on)
+        if "lat" in p:
+            x, y = offset(p, centre)
+            x, y = x / ZOOM[zoom], y / ZOOM[zoom]
+            if math.hypot(x, y) <= 1.02:
+                sym = ARROW[round(p["track"] / 45) % 8] if "track" in p else "o"
+                put(cy - round(y * ry), cx + round(x * rx), sym, on or curses.color_pair(3) | curses.A_BOLD)
+    if planes:
+        put(h - 3, 2, describe(planes[sel], here), curses.color_pair(2))
+    else:
+        put(h - 3, 2, f"Listening on 1090 MHz... {int(time.time() - since)} s. "
+                      "Planes need a clear view of the sky.")
+    put(h - 1, 2, "Up/Down plane   Left/Right zoom   B exit", curses.A_DIM)
+    scr.refresh()
+
+
+def ui(scr, tmp, procs):
+    curses.curs_set(0)
+    curses.use_default_colors()
+    for i, c in enumerate((curses.COLOR_CYAN, curses.COLOR_GREEN, curses.COLOR_YELLOW), 1):
+        curses.init_pair(i, c, -1)
+    scr.timeout(500)
+    here, zoom, picked, since = home(), 4, None, time.time()
+    while True:
+        planes, msgs = load(tmp)
+        # Follow the chosen plane, not its row: the list reorders itself.
+        sel = next((i for i, p in enumerate(planes) if p["hex"] == picked), 0)
+        draw(scr, planes, msgs, sel, zoom, here, since)
+        k = scr.getch()
+        if k == 27:
+            return True
+        if k in (curses.KEY_UP, curses.KEY_DOWN) and planes:
+            sel = (sel + (1 if k == curses.KEY_DOWN else -1)) % len(planes)
+            picked = planes[sel]["hex"]
+        elif k == curses.KEY_LEFT:
+            zoom = min(zoom + 1, len(ZOOM) - 1)
+        elif k == curses.KEY_RIGHT:
+            zoom = max(zoom - 1, 0)
+        if any(p.poll() is not None for p in procs):
+            return False
+
+
+def main():
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(1))
+    os.environ.setdefault("ESCDELAY", "50")
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as tmp:
+        procs = start(tmp, sys.argv[1:] or None)    # arguments replace the radio, for testing
+        try:
+            ok = curses.wrapper(ui, tmp, procs)
+        finally:
+            stop(procs)
+        if not ok:
+            sys.stderr.write(open(tmp + "/err", errors="replace").read()[-1500:])
+            return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
