@@ -185,12 +185,22 @@ def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     signal.signal(signal.SIGHUP, lambda *_: sys.exit(1))
     os.environ.setdefault("ESCDELAY", "50")
+    began, why = time.time(), "did not start"
     with tempfile.TemporaryDirectory(dir="/dev/shm") as tmp:
-        procs = start(tmp, sys.argv[1:] or None)    # arguments replace the radio, for testing
         try:
-            ok = curses.wrapper(ui, tmp, procs)
-        finally:
-            stop(procs)
+            procs = start(tmp, sys.argv[1:] or None)    # arguments replace the radio, for testing
+            try:
+                ok = curses.wrapper(ui, tmp, procs)
+                why = "B pressed" if ok else f"a program stopped: {[p.poll() for p in procs]}"
+            except BaseException as e:
+                why = repr(e)
+                raise
+            finally:
+                stop(procs)
+        finally:                        # the last run only, to explain a surprise exit
+            with open(os.path.expanduser("~/radio/planes.log"), "w") as log:
+                log.write(f"{time.ctime()}: ran {time.time() - began:.1f} s, {why}\n"
+                          + open(tmp + "/err", errors="replace").read()[-3000:])
         if not ok:
             sys.stderr.write(open(tmp + "/err", errors="replace").read()[-1500:])
             return 1
