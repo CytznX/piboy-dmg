@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the instrument-server control panel and its units.
 #
-# Twelve files go to seven different places and nothing else states where; without
+# Fifteen files go to eight different places and nothing else states where; without
 # this, reproducing the setup means reverse-engineering paths out of menu.sh and
 # a flattened config filename. Mirrors config/udev/install.sh.
 set -euo pipefail
@@ -32,6 +32,11 @@ install -d -o "$USER_NAME" -g "$USER_NAME" \
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" menu.sh "$HOME_DIR/instruments/menu.sh"
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" radio.sh "$HOME_DIR/instruments/radio.sh"
 say "menus      -> $HOME_DIR/instruments/{menu,radio}.sh"
+
+install -m 755 -o "$USER_NAME" -g "$USER_NAME" claude-pad.sh "$HOME_DIR/instruments/claude-pad.sh"
+say "claude     -> $HOME_DIR/instruments/claude-pad.sh"
+command -v tmux >/dev/null || warn "Claude needs: sudo apt install tmux"
+[ -x "$HOME_DIR/.local/bin/claude" ] || warn "Claude needs Claude Code in ~/.local/bin"
 
 # readsb decodes for the plane tracker. Mask its service BEFORE installing it, or
 # it would start at boot and hunt for an RTL-SDR.
@@ -87,13 +92,19 @@ sudo install -d /opt/retropie/configs/ports/radio
 sub ports-radio-emulators.cfg > "$tmpd/radio.cfg"
 sudo install -m 644 -o "$USER_NAME" -g "$USER_NAME" \
      "$tmpd/radio.cfg" /opt/retropie/configs/ports/radio/emulators.cfg
-say "runcommand -> /opt/retropie/configs/ports/{instruments,radio}/emulators.cfg"
+sudo install -d /opt/retropie/configs/ports/claude
+sub ports-claude-emulators.cfg > "$tmpd/claude.cfg"
+sudo install -m 644 -o "$USER_NAME" -g "$USER_NAME" \
+     "$tmpd/claude.cfg" /opt/retropie/configs/ports/claude/emulators.cfg
+say "runcommand -> /opt/retropie/configs/ports/{instruments,radio,claude}/emulators.cfg"
 
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" \
      "Instrument Servers.sh" "$HOME_DIR/RetroPie/roms/ports/Instrument Servers.sh"
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" \
      "Radio Tools.sh" "$HOME_DIR/RetroPie/roms/ports/Radio Tools.sh"
-say "ES ports   -> $HOME_DIR/RetroPie/roms/ports/{Instrument Servers,Radio Tools}.sh"
+install -m 755 -o "$USER_NAME" -g "$USER_NAME" \
+     "Claude.sh" "$HOME_DIR/RetroPie/roms/ports/Claude.sh"
+say "ES ports   -> $HOME_DIR/RetroPie/roms/ports/{Instrument Servers,Radio Tools,Claude}.sh"
 
 # plugdev so the non-root scope server can claim the device; systemd-journal so
 # the menu's Logs screen shows unit output instead of "-- No entries --".
