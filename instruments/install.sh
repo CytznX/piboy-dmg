@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the instrument-server control panel and its units.
 #
-# Fifteen files go to eight different places and nothing else states where; without
+# Twenty files go to ten different places and nothing else states where; without
 # this, reproducing the setup means reverse-engineering paths out of menu.sh and
 # a flattened config filename. Mirrors config/udev/install.sh.
 set -euo pipefail
@@ -27,7 +27,7 @@ say "installing for $USER_NAME ($HOME_DIR)"
 # ---- directories first: every later step assumes these exist ----------------
 install -d -o "$USER_NAME" -g "$USER_NAME" \
         "$HOME_DIR/instruments" "$HOME_DIR/instruments/data" \
-        "$HOME_DIR/RetroPie/roms/ports"
+        "$HOME_DIR/RetroPie/roms/ports/Tools"
 
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" menu.sh "$HOME_DIR/instruments/menu.sh"
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" radio.sh "$HOME_DIR/instruments/radio.sh"
@@ -45,7 +45,28 @@ say "planes     -> $HOME_DIR/instruments/planes"
 command -v readsb >/dev/null ||
     warn "planes needs: sudo systemctl mask readsb; sudo apt install readsb"
 
-# FM and aircraft receiver behind Radio Tools. Optional: the rest works without.
+# Network Tools. sniffnet, rustnet, kismet and ntopng come from their own sites.
+install -m 755 -o "$USER_NAME" -g "$USER_NAME" net.sh gui.sh padmouse.py "$HOME_DIR/instruments/"
+say "network    -> $HOME_DIR/instruments/{net.sh,gui.sh,padmouse.py}"
+for c in etherape sniffnet rustnet ntopng redis-server kismet chromium wlrctl; do
+    command -v "$c" >/dev/null || warn "Network Tools needs: $c"
+done
+python3 -c 'import evdev' 2>/dev/null || warn "Network Tools needs: sudo apt install python3-evdev"
+if command -v rustnet >/dev/null; then sudo setcap cap_net_raw=ep "$(command -v rustnet)"; fi
+# Kismet's web page is for this machine only, and the menu starts what it needs.
+if [ -d /etc/kismet ] && [ ! -e /etc/kismet/kismet_site.conf ]; then
+    printf '# Only this machine may open the web page.\nhttpd_bind_address=127.0.0.1\n' |
+        sudo tee /etc/kismet/kismet_site.conf >/dev/null
+fi
+
+# The rest of Radio Tools. SDR++ comes from its own site; the two aircraft
+# message decoders have to be built (github.com/f00b4r0/acarsdec v4.7 and
+# szpajder/dumpvdl2 v2.7.0, both with szpajder/libacars and SoapySDR).
+for c in sdrpp inspectrum "$HOME_DIR/instruments/acarsdec" "$HOME_DIR/instruments/dumpvdl2"; do
+    command -v "$c" >/dev/null || warn "Radio Tools needs: $c"
+done
+
+# FM, weather and aircraft receiver behind Radio Tools. Optional: the rest works without.
 if gcc -O3 -ffast-math -o "$HOME_DIR/instruments/tuner" tuner.c \
        -lhackrf -lasound -lm -lpthread; then
     say "tuner      -> $HOME_DIR/instruments/tuner"
@@ -96,15 +117,21 @@ sudo install -d /opt/retropie/configs/ports/claude
 sub ports-claude-emulators.cfg > "$tmpd/claude.cfg"
 sudo install -m 644 -o "$USER_NAME" -g "$USER_NAME" \
      "$tmpd/claude.cfg" /opt/retropie/configs/ports/claude/emulators.cfg
-say "runcommand -> /opt/retropie/configs/ports/{instruments,radio,claude}/emulators.cfg"
+sudo install -d /opt/retropie/configs/ports/nettools
+sub ports-nettools-emulators.cfg > "$tmpd/nettools.cfg"
+sudo install -m 644 -o "$USER_NAME" -g "$USER_NAME" \
+     "$tmpd/nettools.cfg" /opt/retropie/configs/ports/nettools/emulators.cfg
+say "runcommand -> /opt/retropie/configs/ports/{instruments,radio,claude,nettools}/emulators.cfg"
 
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" \
-     "Instrument Servers.sh" "$HOME_DIR/RetroPie/roms/ports/Instrument Servers.sh"
+     "Instrument Servers.sh" "$HOME_DIR/RetroPie/roms/ports/Tools/Instrument Servers.sh"
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" \
-     "Radio Tools.sh" "$HOME_DIR/RetroPie/roms/ports/Radio Tools.sh"
+     "Radio Tools.sh" "$HOME_DIR/RetroPie/roms/ports/Tools/Radio Tools.sh"
 install -m 755 -o "$USER_NAME" -g "$USER_NAME" \
-     "Claude.sh" "$HOME_DIR/RetroPie/roms/ports/Claude.sh"
-say "ES ports   -> $HOME_DIR/RetroPie/roms/ports/{Instrument Servers,Radio Tools,Claude}.sh"
+     "Claude.sh" "$HOME_DIR/RetroPie/roms/ports/Tools/Claude.sh"
+install -m 755 -o "$USER_NAME" -g "$USER_NAME" \
+     "Network Tools.sh" "$HOME_DIR/RetroPie/roms/ports/Tools/Network Tools.sh"
+say "ES ports   -> $HOME_DIR/RetroPie/roms/ports/Tools/{Instrument Servers,Radio Tools,Claude,Network Tools}.sh"
 
 # plugdev so the non-root scope server can claim the device; systemd-journal so
 # the menu's Logs screen shows unit output instead of "-- No entries --".
@@ -125,5 +152,5 @@ fi
 
 sudo systemctl daemon-reload
 say "done - units installed but NOT enabled; start them from"
-say "EmulationStation: Ports -> Instrument Servers"
+say "EmulationStation: Ports -> Tools -> Instrument Servers"
 [ "$sudoers_ok" = 1 ] || exit 1

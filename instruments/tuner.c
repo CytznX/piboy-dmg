@@ -1,6 +1,7 @@
-/* tuner - FM broadcast and aircraft-band receiver for the HackRF. RECEIVE ONLY.
+/* tuner - FM broadcast, aircraft-band and NOAA weather receiver for the HackRF.
+ * RECEIVE ONLY.
  *
- *   tuner fm|air [alsa-device]
+ *   tuner fm|air|wx [alsa-device]
  *
  * Driven by the keys joy2key sends for the gamepad: d-pad = arrows, A = Enter,
  * B = Esc, X = Space, Y = Tab, shoulders = PgUp/PgDn.
@@ -8,6 +9,7 @@
  * Signal path: 2.4 Msps -> shift fs/4 -> FIR /10 -> 240 ksps
  *                FM:  discriminator -> FIR /5 -> de-emphasis -> 48 kHz mono
  *                AM:  FIR /5 -> envelope -> 48 kHz
+ *                WX:  FIR /5 -> discriminator -> 48 kHz (narrow FM)
  * The radio is tuned 600 kHz (fs/4) below the station, because the HackRF puts
  * a DC spike at its centre frequency.
  *
@@ -92,6 +94,7 @@ static float i1[T1 + BLK], q1[T1 + BLK];        /* history + block */
 static float i2[T2 + N1], q2[T2 + N1];
 static float audio[N2];
 static float mod_rms;                           /* AM modulation depth */
+static int wx;                                  /* narrow FM on the AM path */
 
 static void lowpass(float *h, int n, double cut)        /* cut = f/fs */
 {
@@ -145,6 +148,11 @@ static void demod(const int8_t *iq, int fm)
         if (fm) {
             de += (a - de) * 0.2425f;           /* 75 us, US de-emphasis */
             audio[n] = de * 0.35f;              /* 75 kHz deviation = 0.69 */
+        } else if (wx) {
+            float b = dot(q2 + n * 5 + 5, ham, T2);
+            de += (atan2f(b * pi_ - a * pq_, a * pi_ + b * pq_) - de) * 0.2425f;
+            pi_ = a; pq_ = b;
+            audio[n] = de * 0.9f;               /* 5 kHz deviation = 0.65 */
         } else {
             /* Dividing by the carrier level doubles as the volume control:
              * near and far aircraft come out equally loud. */
@@ -266,6 +274,7 @@ static void play(int muted)
 static int fm;
 static double freq, lo, hi, step;
 static int gain = 32, squelch = 15;
+static int used;                                /* gain in force, if lower */
 static enum { LISTEN, SEEK, SCAN } state;
 static int scanning, dir, hop, hops;            /* scanning: resume after a call */
 static double cand, seek_from, skips[MAXSKIP], heard[6];
@@ -280,16 +289,47 @@ static double now(void)
     return t.tv_sec + t.tv_nsec / 1e9;
 }
 
-static void retune(double c)
+static void set_gain(int g)     /* LNA goes in 8s, VGA in 2s */
 {
-    centre = c;
-    hackrf_set_freq(dev, llrint(c * 1e6));
+    int lna = g * 2 / 3 / 8 * 8;
+    if (lna > 40) lna = 40;
+    used = g;
+    hackrf_set_lna_gain(dev, lna);
+    hackrf_set_vga_gain(dev, (g - lna) & ~1);
+}
+
+static void settle(void)        /* forget what was heard before a change */
+{
     pthread_mutex_lock(&mu);
     rhead = rfill = 0;
     rskip = 2;                  /* the transfer in flight, and one to settle */
     pthread_mutex_unlock(&mu);
     memset(spec, 0, sizeof spec);
     nspec = 0;
+}
+
+/* A strong local station needs far less gain than the rest of the band, and an
+ * overloaded receiver invents stations. Back off until it fits; the next
+ * retune starts again from the chosen gain. */
+static int overloaded(const int8_t *iq)
+{
+    int n = 0;
+    for (int i = 0; i < BLK * 2; i++)
+        n += iq[i] >= 127 || iq[i] <= -127;
+    if (n < BLK * 2 / 1000 || used <= 8)
+        return 0;
+    set_gain(used - (n > BLK / 5 ? 16 : 8) < 8 ? 8 : used - (n > BLK / 5 ? 16 : 8));
+    settle();
+    return 1;
+}
+
+static void retune(double c)
+{
+    centre = c;
+    hackrf_set_freq(dev, llrint(c * 1e6));
+    if (used != gain)
+        set_gain(gain);
+    settle();
 }
 
 static void listen_to(double f)
@@ -359,15 +399,36 @@ static void scan_eval(void)
     }
 }
 
+/* A strong station also shows up 2.4 MHz (one FS) away, as a ghost that is only
+ * there when the radio is tuned to the side nearer the real one. So a find has
+ * to be there from both sides. */
+static int checking;
+
 static void seek_eval(void)
 {
+    if (checking) {
+        if (level(cand, 0.075) > 6) {
+            if (checking++ == 1)
+                retune(cand - OFFSET);
+            else {
+                checking = 0;
+                listen_to(cand);
+            }
+            return;
+        }
+        checking = 0;
+        cand += dir * step;
+        seek_hop();
+        return;
+    }
     for (; fabs(cand - centre) < 0.65; cand += dir * step) {
         float l;
         if (cand < lo - 1e-6 || cand > hi + 1e-6)
             break;
         l = level(cand, 0.075);
-        if (l > 12 && l > level(cand - step, 0.075) && l > level(cand + step, 0.075)) {
-            listen_to(cand);
+        if (l > 6 && l > level(cand - step, 0.075) && l > level(cand + step, 0.075)) {
+            checking = 1;
+            retune(cand + OFFSET);
             return;
         }
     }
@@ -381,19 +442,21 @@ static void seek_eval(void)
 
 static void seek(int d)
 {
-    dir = d; hops = 0; seek_from = freq;
+    dir = d; hops = checking = 0; seek_from = freq;
     cand = freq + d * step;
     if (cand < lo - 1e-6) cand = hi;
     if (cand > hi + 1e-6) cand = lo;
     seek_hop();
 }
 
-static void set_gain(void)      /* LNA goes in 8s, VGA in 2s */
+static void strongest(void)     /* all seven weather channels fit in one view */
 {
-    int lna = gain * 2 / 3 / 8 * 8;
-    if (lna > 40) lna = 40;
-    hackrf_set_lna_gain(dev, lna);
-    hackrf_set_vga_gain(dev, (gain - lna) & ~1);
+    double best = freq;
+    for (double f = lo; f < hi + 1e-6; f += step)
+        if (level(f, 0.006) > level(best, 0.006))
+            best = f;
+    if (fabs(best - freq) > 1e-6)
+        listen_to(best);
 }
 
 /* ---- screen ------------------------------------------------------------- */
@@ -412,7 +475,7 @@ static void draw(int open)
 
     /* The status bar covers the first two rows. */
     printf("\033[H\033[K\r\n\033[K\r\n\033[1;36m  %s\033[0m\033[K\r\n\033[K\r\n",
-           fm ? "FM RADIO" : "AIRCRAFT RADIO");
+           fm ? "FM RADIO" : wx ? "WEATHER RADIO" : "AIRCRAFT RADIO");
     snprintf(num, sizeof num, fm ? "%.1f" : "%.3f", state == LISTEN ? freq : centre);
     for (int r = 0; r < 5; r++) {
         printf("    %s", state == LISTEN && open ? "\033[42m" : "\033[47m");
@@ -430,9 +493,15 @@ static void draw(int open)
            state == SEEK ? "Seeking..." : state == SCAN ? "Scanning for voices..." :
            scanning && open ? "Scan paused on a call" : open ? "Playing" : "Quiet");
     if (fm)
-        printf("    Gain %d\033[K\r\n\033[K\r\n"
+        printf("    Gain %d%s\033[K\r\n\033[K\r\n"
                "    Left/Right  tune          Up/Down  next station\033[K\r\n"
-               "    Shoulders   gain          B        exit\033[K\r\n", gain);
+               "    Shoulders   gain          B        exit\033[K\r\n", used,
+               used < gain ? "  (lowered for a strong station)" : "");
+    else if (wx)
+        printf("    Gain %d    Squelch %d dB\033[K\r\n\033[K\r\n"
+               "    A           strongest     Left/Right  tune\033[K\r\n"
+               "    Y           squelch       Shoulders   gain\033[K\r\n"
+               "    B           exit\033[K\r\n", gain, squelch);
     else {
         printf("    Gain %d    Squelch %d dB    Skipped %d\033[K\r\n    Heard: ",
                gain, squelch, nskips);
@@ -499,24 +568,25 @@ static void handle(int k)
     case K_UP: case K_DOWN:
         if (fm) {
             if (state == LISTEN) seek(k == K_UP ? 1 : -1);
-        } else {
+        } else if (!wx) {
             scanning = 0;
             listen_to(base + (k == K_UP ? 1 : -1));
         }
         break;
     case K_A:
         if (fm) break;
+        if (wx) { strongest(); break; }
         scanning = !scanning;
         if (scanning) scan_hop(); else listen_to(base);
         break;
     case K_X:
-        if (fm || state != LISTEN) break;
+        if (fm || wx || state != LISTEN) break;
         skip_freq();
         if (scanning) scan_hop();
         break;
-    case K_Y: squelch = squelch >= 30 ? 10 : squelch + 5; break;
-    case K_PGUP: if (gain < 90) gain += 6; set_gain(); break;
-    case K_PGDN: if (gain > 8)  gain -= 6; set_gain(); break;
+    case K_Y: squelch = squelch >= 30 ? 5 : squelch + 5; break;
+    case K_PGUP: if (gain < 90) gain += 6; set_gain(gain); break;
+    case K_PGDN: if (gain > 8)  gain -= 6; set_gain(gain); break;
     }
 }
 
@@ -536,17 +606,20 @@ int main(int argc, char **argv)
     struct termios t;
     char path[256];
     FILE *f;
-    int e, tick = 0;
+    int e, tick = 0, tuned = 0;
 
-    if (argc < 2 || (strcmp(argv[1], "fm") && strcmp(argv[1], "air"))) {
-        fprintf(stderr, "usage: tuner fm|air [alsa-device]\n");
+    if (argc < 2 || (strcmp(argv[1], "fm") && strcmp(argv[1], "air") && strcmp(argv[1], "wx"))) {
+        fprintf(stderr, "usage: tuner fm|air|wx [alsa-device]\n");
         return 2;
     }
     fm = !strcmp(argv[1], "fm");
-    lo = fm ? 87.9 : 118.0;
-    hi = fm ? 107.9 : 136.975;
+    wx = !strcmp(argv[1], "wx");
+    lo = fm ? 87.9 : wx ? 162.4 : 118.0;
+    hi = fm ? 107.9 : wx ? 162.55 : 136.975;
     step = fm ? 0.2 : 0.025;
-    freq = fm ? 91.5 : 121.5;
+    freq = fm ? 91.5 : wx ? 162.4 : 121.5;
+    if (fm || wx) gain = 70;            /* overloaded() brings it down when needed */
+    if (wx) squelch = 5;
     snprintf(path, sizeof path, "%s/radio/.last_%s", getenv("HOME") ?: ".", argv[1]);
     if ((f = fopen(path, "r"))) {
         double v;
@@ -557,7 +630,7 @@ int main(int argc, char **argv)
     }
     lowpass(h1, T1, 100e3 / FS);
     lowpass(hfm, T2, 15e3 / 240e3);
-    lowpass(ham, T2, 5e3 / 240e3);
+    lowpass(ham, T2, (wx ? 8e3 : 5e3) / 240e3);
 
     if ((e = snd_pcm_open(&pcm, argc > 2 ? argv[2] : "default", SND_PCM_STREAM_PLAYBACK, 0)) < 0 ||
         (e = snd_pcm_set_params(pcm, SND_PCM_FORMAT_S16, SND_PCM_ACCESS_RW_INTERLEAVED,
@@ -572,7 +645,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "HackRF: %s\n", hackrf_error_name(e));
         return 1;
     }
-    set_gain();
+    set_gain(gain);
     listen_to(freq);
     if ((e = hackrf_start_rx(dev, rx_cb, NULL))) {
         fprintf(stderr, "HackRF: %s\n", hackrf_error_name(e));
@@ -598,10 +671,13 @@ int main(int argc, char **argv)
             continue;
         }
         e = 0;
+        if (overloaded(iq))
+            continue;
         spectrum(iq);
         if (state == LISTEN) {
             demod(iq, fm);
-            snr = level(freq, fm ? 0.075 : 0.004);
+            snr = level(freq, fm ? 0.075 : wx ? 0.006 : 0.004);
+            if (wx && nspec == 10 && !tuned++) strongest();
             open = fm || snr > squelch;
             play(!open);
             if (open) quiet_since = now();

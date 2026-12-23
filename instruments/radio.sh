@@ -6,6 +6,8 @@
 export TERM=${TERM:-linux}
 BACKTITLE="PiBoy DMG - Radio Tools (receive only)"
 CAP=$HOME/radio/captures
+HERE=$(dirname "$(realpath "$0")")
+. "$HERE/gui.sh"
 RATE=2000000                            # lowest rate the HackRF is specified for
 LNA=32 VGA=24
 TMP=$(mktemp -d) || exit 1
@@ -15,6 +17,8 @@ RXPID=
 JOY2KEY=/opt/retropie/admin/joy2key/joy2key
 cleanup() {
     [ -n "$RXPID" ] && kill "$RXPID" 2>/dev/null
+    pointer blank
+    "$BAR" show
     "$JOY2KEY" stop
     rm -rf "$TMP"
 }
@@ -34,7 +38,7 @@ radio_ready() {
     local u
     for u in piboy-rtl433 soapyremote-server; do
         if systemctl is-active --quiet "$u"; then
-            dlg --msgbox "$u is running and may be using the HackRF.\n\nStop it in Ports -> Instrument Servers first." 9 60
+            dlg --msgbox "$u is running and may be using the HackRF.\n\nStop it in Ports -> Tools -> Instrument Servers first." 9 60
             return 1
         fi
     done
@@ -161,9 +165,10 @@ captures() {
         file=$(pick --title "Saved captures" --cancel-label Back --menu "" 20 72 13 "${items[@]}") || return
         path=$CAP/$file
         case "$file" in
-            *.cs8) act=$(pick --title "$file" --cancel-label Back --menu "" 11 64 3 \
+            *.cs8) act=$(pick --title "$file" --cancel-label Back --menu "" 12 64 4 \
                        decode "Identify known devices" \
                        pulses "Analyze pulse timing" \
+                       inspect "Look closely (Inspectrum)" \
                        delete "Delete") || continue ;;
             *)     act=$(pick --title "$file" --cancel-label Back --menu "" 10 64 2 \
                        view "View messages" delete "Delete") || continue ;;
@@ -177,10 +182,75 @@ captures() {
                     timeout 120 rtl_433 -r "$path" -A
                 fi 2>&1 | plain > "$TMP/out"
                 dlg --title "$file" --textbox "$TMP/out" 22 74 ;;
+            inspect) QT_QPA_PLATFORM=wayland window inspectrum inspectrum -r $RATE "$path" ;;
             view)   dlg --title "$file" --textbox "$path" 22 74 ;;
             delete) dlg --defaultno --yesno "Delete $file?" 7 64 && rm -f "$path" ;;
         esac
     done
+}
+
+# Mouse programs: stick moves, A clicks, B quits.
+window() {      # app-id command...
+    dlg --infobox "Opening..." 3 20
+    "${@:2}" >"$TMP/err" 2>&1 &
+    RXPID=$!
+    local i
+    for i in $(seq 40); do              # Inspectrum can take ten seconds
+        wlrctl toplevel fullscreen "app_id:$1" 2>/dev/null && break
+        kill -0 "$RXPID" 2>/dev/null || break
+        sleep 0.5
+    done
+    hold "$RXPID"
+    kill "$RXPID" 2>/dev/null; wait "$RXPID" 2>/dev/null; RXPID=
+    release
+}
+
+waterfall() {
+    radio_ready || return
+    # First run: choose the HackRF, and settings that suit a small screen.
+    if [ ! -f ~/.config/sdrpp/hackrf_config.json ]; then
+        mkdir -p ~/.config/sdrpp
+        python3 - "$(sed -n 's/^Serial number: //p' "$TMP/info" | head -1)" <<'P'
+import json, os, sys
+def save(name, value):
+    with open(os.path.expanduser(f"~/.config/sdrpp/{name}.json"), "w") as f:
+        json.dump(value, f, indent=4)
+save("hackrf_config", {"device": sys.argv[1], "devices": {sys.argv[1]: {
+    "sampleRate": 4000000, "lnaGain": 16, "vgaGain": 16, "amp": False, "biasT": False}}})
+save("config", {"source": "HackRF", "frequency": 91500000.0, "showMenu": False,
+                "fftSize": 8192, "fftRate": 15, "min": -90.0, "max": 0.0})
+save("radio_config", {"Radio": {"selectedDemodId": 1, "WFM": {"deempMode": "75us"}}})
+P
+    fi
+    window sdrpp sdrpp --autostart
+}
+
+# Text messages between aircraft and airlines: ACARS on 130-131 MHz, and its
+# faster replacement VDL2 on 136 MHz. US channels.
+messages() {
+    local kind
+    kind=$(pick --title "Aircraft messages" --cancel-label Back --menu "" 10 60 2 \
+        acars "ACARS, 130-131 MHz" \
+        vdl2  "VDL2, 136 MHz (newer, busier)") || return
+    radio_ready || return
+    echo "Listening. Messages appear below as aircraft send them." > "$TMP/live"
+    if [ "$kind" = acars ]; then
+        # 50 is shared out as LNA 32, VGA 16. Any higher turns the amp on.
+        exec "$HERE/acarsdec" --soapysdr driver=hackrf -g 50 --output full:file \
+            130.025 130.425 130.450 131.125 131.475 131.525 131.550 131.725 131.825 131.850
+    else
+        exec "$HERE/dumpvdl2" --soapysdr driver=hackrf --soapy-gain LNA=$LNA,VGA=$VGA,AMP=0 \
+            --oversample 20 --output decoded:text:file:path=- \
+            136650000 136700000 136725000 136775000 136800000 136875000 136925000 136975000
+    fi > >(plain >> "$TMP/live") 2>"$TMP/err" &
+    RXPID=$!
+    sleep 3
+    if kill -0 "$RXPID" 2>/dev/null; then
+        dlg --title "Aircraft messages - A to stop" --exit-label Stop --tailbox "$TMP/live" 22 78
+    else
+        dlg --title "Decoder stopped" --textbox "$TMP/err" 16 70
+    fi
+    kill "$RXPID" 2>/dev/null; wait "$RXPID" 2>/dev/null; RXPID=
 }
 
 listen() {      # program [arg] - draws its own screen and takes the same keys
@@ -191,17 +261,22 @@ listen() {      # program [arg] - draws its own screen and takes the same keys
 
 while true; do
     CHOICE=$(pick --title "Radio Tools" --cancel-label Exit \
-        --menu "\nD-pad to move, A to select, B to go back\n" 17 62 7 \
+        --menu "\nD-pad to move, A to select, B to go back\n" 20 62 10 \
         fm     "FM radio" \
+        wx     "NOAA weather radio" \
         air    "Aircraft radio" \
         planes "Plane tracker" \
+        text   "Aircraft messages" \
+        view   "Live view of the airwaves (SDR++)" \
         scan   "Scan for signals" \
         decode "Decode sensors and remotes live" \
         record "Record a raw signal" \
         saved  "Saved captures") || break
     case "$CHOICE" in
-        fm|air) listen tuner "$CHOICE" ;;
+        fm|air|wx) listen tuner "$CHOICE" ;;
         planes) listen planes ;;
+        text) messages ;;
+        view) waterfall ;;
         scan) scan ;;
         decode) decode_live ;;
         record) record ;;
